@@ -31,9 +31,18 @@ const WINDOW_SECS: i64 = 5 * 3600;
 #[derive(Clone)]
 struct Endpoint {
     port: u16,
+    /// Antigravity 2.41+ hub servers listen on plain HTTP (`httpPort` with
+    /// `httpsPort: 0`); older servers and the IDE use HTTPS with a self-signed cert.
+    https: bool,
     csrf: String,
     /// Freshness of the file we learned this from — newest is tried first.
     seen: SystemTime,
+}
+
+impl Endpoint {
+    fn scheme(&self) -> &'static str {
+        if self.https { "https" } else { "http" }
+    }
 }
 
 /// Every place a running language server announces itself, best first.
@@ -83,7 +92,7 @@ fn candidates() -> Vec<Endpoint> {
         out.retain(|e| listening.iter().any(|(_, port)| *port == e.port));
     }
 
-    out.dedup_by(|a, b| a.port == b.port && a.csrf == b.csrf);
+    out.dedup_by(|a, b| a.port == b.port && a.https == b.https && a.csrf == b.csrf);
     out
 }
 
@@ -123,6 +132,7 @@ fn from_processes(out: &mut Vec<Endpoint>) {
         for port in chosen {
             out.push(Endpoint {
                 port,
+                https: true,
                 csrf: csrf.clone(),
                 seen: SystemTime::now(),
             });
@@ -160,7 +170,34 @@ struct DaemonInfo {
     #[serde(default)]
     https_port: Option<u16>,
     #[serde(default)]
+    http_port: Option<u16>,
+    #[serde(default)]
     csrf_token: Option<String>,
+}
+
+fn push_daemon_endpoints(raw: &str, seen: SystemTime, out: &mut Vec<Endpoint>) {
+    let Ok(info) = serde_json::from_str::<DaemonInfo>(raw) else {
+        return;
+    };
+    let Some(csrf) = info.csrf_token.filter(|t| !t.is_empty()) else {
+        return;
+    };
+    if let Some(port) = info.https_port.filter(|p| *p > 0) {
+        out.push(Endpoint {
+            port,
+            https: true,
+            csrf: csrf.clone(),
+            seen,
+        });
+    }
+    if let Some(port) = info.http_port.filter(|p| *p > 0) {
+        out.push(Endpoint {
+            port,
+            https: false,
+            csrf,
+            seen,
+        });
+    }
 }
 
 fn scan_daemon_dir(dir: &Path, out: &mut Vec<Endpoint>) {
@@ -175,19 +212,11 @@ fn scan_daemon_dir(dir: &Path, out: &mut Vec<Endpoint>) {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(info) = serde_json::from_str::<DaemonInfo>(&raw) else {
-            continue;
-        };
-        if let (Some(port), Some(csrf)) = (info.https_port, info.csrf_token) {
-            out.push(Endpoint {
-                port,
-                csrf,
-                seen: e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
-            });
-        }
+        let seen = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        push_daemon_endpoints(&raw, seen, out);
     }
 }
 
@@ -206,8 +235,13 @@ fn from_main_log(path: &Path) -> Option<Endpoint> {
     let port: u16 = last_after(&text, "127.0.0.1:", |c| c.is_ascii_digit())?
         .parse()
         .ok()?;
+    let https = text
+        .rfind("127.0.0.1:")
+        .map(|at| !text[..at].ends_with("http://"))
+        .unwrap_or(true);
     Some(Endpoint {
         port,
+        https,
         csrf,
         seen: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
     })
@@ -424,7 +458,8 @@ pub fn fetch() -> Result<Snapshot, FetchError> {
             Ok(status) => {
                 remember(ep);
                 diag(&format!(
-                    "antigravity: 200 from port {} in {} ms",
+                    "antigravity: 200 from {}://127.0.0.1:{} in {} ms",
+                    ep.scheme(),
                     ep.port,
                     started.elapsed().as_millis()
                 ));
@@ -441,7 +476,11 @@ pub fn fetch() -> Result<Snapshot, FetchError> {
                 return Ok(build_snapshot(status, summary));
             }
             Err(e) => {
-                diag(&format!("antigravity: port {} -> {e}", ep.port));
+                diag(&format!(
+                    "antigravity: {}://127.0.0.1:{} -> {e}",
+                    ep.scheme(),
+                    ep.port
+                ));
                 last_err = e;
             }
         }
@@ -454,7 +493,7 @@ pub fn fetch() -> Result<Snapshot, FetchError> {
 }
 
 fn call<T: serde::de::DeserializeOwned>(ep: &Endpoint, path: &str) -> Result<T, String> {
-    let url = format!("https://127.0.0.1:{}{path}", ep.port);
+    let url = format!("{}://127.0.0.1:{}{path}", ep.scheme(), ep.port);
     let resp = agent()
         .post(&url)
         .set("Content-Type", "application/json")
@@ -792,7 +831,7 @@ mod tests {
     #[ignore]
     fn probe_live_quota() {
         for ep in candidates() {
-            println!("endpoint :{}", ep.port);
+            println!("endpoint {}://127.0.0.1:{}", ep.scheme(), ep.port);
             match quota_summary(&ep) {
                 Ok(s) => {
                     println!("  groups: {}", s.groups.len());
@@ -824,5 +863,43 @@ mod tests {
         assert_eq!(window_label(5 * 3600), "5h");
         assert_eq!(window_label(7 * 24 * 3600), "7d");
         assert_eq!(window_label(30 * 24 * 3600), "30d");
+    }
+
+    #[test]
+    fn daemon_json_supports_hub_http_and_legacy_https_ports() {
+        let now = SystemTime::UNIX_EPOCH;
+
+        // Antigravity 2.41+ / 2.42.0 hub_*.json: httpsPort is 0, plain HTTP on httpPort.
+        let mut hub = Vec::new();
+        push_daemon_endpoints(
+            r#"{"pid":16560,"httpsPort":0,"httpPort":8931,"lsVersion":"2.42.0","csrfToken":"tok-hub","subclientType":"hub"}"#,
+            now,
+            &mut hub,
+        );
+        assert_eq!(hub.len(), 1);
+        assert_eq!(hub[0].port, 8931);
+        assert!(!hub[0].https);
+        assert_eq!(hub[0].csrf, "tok-hub");
+
+        // Legacy ls_*.json: HTTPS tried before HTTP.
+        let mut legacy = Vec::new();
+        push_daemon_endpoints(
+            r#"{"pid":11676,"httpsPort":13973,"httpPort":13974,"lspPort":13979,"lsVersion":"1.20.3","csrfToken":"tok-ls"}"#,
+            now,
+            &mut legacy,
+        );
+        assert_eq!(legacy.len(), 2);
+        assert_eq!((legacy[0].port, legacy[0].https), (13973, true));
+        assert_eq!((legacy[1].port, legacy[1].https), (13974, false));
+
+        // Missing or empty CSRF token produces no endpoints.
+        let mut missing = Vec::new();
+        push_daemon_endpoints(r#"{"httpsPort":0,"httpPort":8931}"#, now, &mut missing);
+        push_daemon_endpoints(
+            r#"{"httpsPort":0,"httpPort":8931,"csrfToken":""}"#,
+            now,
+            &mut missing,
+        );
+        assert!(missing.is_empty());
     }
 }
